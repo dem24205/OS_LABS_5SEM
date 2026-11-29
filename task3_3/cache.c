@@ -1,36 +1,35 @@
-#include "cache.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
 
-//TODO: единообразие отсоединяемых потоков
-//общая косметика (перегруппирование функций для удобства)
-//учет монитора при shutdown
-//логирование единого формата
+#include "cache.h"
 
 #define ENTRY_INIT_CAP 65536
+#define BUF_GROWTH_FACTOR 2
+#define BYTES_PER_KB 1024
+
 #define REFS_NEW_ENTRY 1
 #define REFS_HOLDER_TABLE 1
 #define REFS_HOLDER_CLIENT 1
 #define REFS_HOLDER_LOADER 1
 #define REFS_ON_CREATE (REFS_HOLDER_TABLE + REFS_HOLDER_CLIENT + REFS_HOLDER_LOADER)
-#define BUF_GROWTH_FACTOR 2
+
 #define GC_WATERMARK_PERCENT 85
 #define PERCENT_TOTAL 100
 
 static struct entry *table_head = NULL;
 static pthread_mutex_t table_mutex = PTHREAD_MUTEX_INITIALIZER;
-
 static uint64_t lru_clock = 0;
-static size_t total_cache_size = 0;    
-static size_t max_cache_size = 0; 
+
+static size_t total_buf_bytes = 0;
+static size_t max_buf_bytes = 0;
 static size_t gc_watermark = 0;
-static pthread_cond_t gc_need_cond = PTHREAD_COND_INITIALIZER; 
 
 static pthread_t monitor_tid;
-static pthread_cond_t gc_done_cond = PTHREAD_COND_INITIALIZER; 
-static int gc_requested = 0;         
+static pthread_cond_t gc_need_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t gc_done_cond = PTHREAD_COND_INITIALIZER;
+static int gc_requested = 0;
 static unsigned long gc_epoch = 0;
 static size_t gc_needed = 0;
 
@@ -40,8 +39,19 @@ int cache_is_shutting_down(void) {
     return atomic_load(&shutting_down);
 }
 
+
+void cache_set_limit(size_t bytes) {
+    pthread_mutex_lock(&table_mutex);
+    max_buf_bytes = bytes;
+    gc_watermark = bytes / PERCENT_TOTAL * GC_WATERMARK_PERCENT;
+    fprintf(stderr, "[cache] limit %zu KB, gc from %zu KB\n",
+            max_buf_bytes / BYTES_PER_KB, gc_watermark / BYTES_PER_KB);
+    pthread_mutex_unlock(&table_mutex);
+}
+
+
 static void wake_monitor(void) {
-    if (total_cache_size >= gc_watermark) {
+    if (total_buf_bytes >= gc_watermark) {
         gc_requested = 1;
         pthread_cond_signal(&gc_need_cond);
     }
@@ -59,47 +69,41 @@ static void wait_for_monitor(size_t need) {
     }
 }
 
+
 static int cache_reserve(size_t delta, size_t size_after) {
     pthread_mutex_lock(&table_mutex);
 
-    if (size_after > max_cache_size) { 
-        fprintf(stderr, "[cache] reject: entry would be %zu KB, cache limit is %zu KB\n",
-                size_after / 1024, max_cache_size / 1024);
+    if (size_after > max_buf_bytes) {
+        fprintf(stderr, "[cache] reject entry: would be %zu KB, limit %zu KB\n",
+                size_after / BYTES_PER_KB, max_buf_bytes / BYTES_PER_KB);
         pthread_mutex_unlock(&table_mutex);
         return -1;
     }
-    if (total_cache_size + delta > max_cache_size) {
+    if (total_buf_bytes + delta > max_buf_bytes) {
         wait_for_monitor(delta);
-        if (total_cache_size + delta > max_cache_size) {
-            fprintf(stderr, "[cache] reject: need %zu KB, used %zu of %zu KB, nothing to evict\n",
-                    delta / 1024, total_cache_size / 1024, max_cache_size / 1024);
+        if (total_buf_bytes + delta > max_buf_bytes) {
+            fprintf(stderr, "[cache] reject entry: need %zu KB, used %zu of %zu KB, nothing to evict\n",
+                    delta / BYTES_PER_KB, total_buf_bytes / BYTES_PER_KB,
+                    max_buf_bytes / BYTES_PER_KB);
             pthread_mutex_unlock(&table_mutex);
             return -1;
         }
     }
 
-    total_cache_size += delta;
+    total_buf_bytes += delta;
     wake_monitor();
-    fprintf(stderr, "[cache] used %zu KB\n", total_cache_size / 1024);
+    fprintf(stderr, "[cache] used %zu KB\n", total_buf_bytes / BYTES_PER_KB);
     pthread_mutex_unlock(&table_mutex);
     return 0;
 }
 
 static void cache_unreserve(size_t bytes) {
     pthread_mutex_lock(&table_mutex);
-    total_cache_size -= bytes;
-    fprintf(stderr, "[cache] used %zu KB\n", total_cache_size / 1024);
+    total_buf_bytes -= bytes;
+    fprintf(stderr, "[cache] used %zu KB\n", total_buf_bytes / BYTES_PER_KB);
     pthread_mutex_unlock(&table_mutex);
 }
 
-void cache_set_limit(size_t bytes) {
-    pthread_mutex_lock(&table_mutex);
-    max_cache_size = bytes;
-    gc_watermark = bytes / PERCENT_TOTAL * GC_WATERMARK_PERCENT;
-    fprintf(stderr, "[cache] limit %zu KB, gc from %zu KB\n",
-            max_cache_size / 1024, gc_watermark / 1024);
-    pthread_mutex_unlock(&table_mutex);
-}
 
 struct entry *entry_create(void) {
     struct entry *e = calloc(1, sizeof *e);
@@ -114,12 +118,16 @@ struct entry *entry_create(void) {
     e->cap = ENTRY_INIT_CAP;
     e->state = ENTRY_DOWNLOADING;
     e->refs = REFS_NEW_ENTRY;
-    if (pthread_mutex_init(&e->mutex, NULL) != 0) {
+    int rc = pthread_mutex_init(&e->mutex, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "[error] pthread_mutex_init: %s (code %d)\n", strerror(rc), rc);
         free(e->buf);
         free(e);
         return NULL;
     }
-    if (pthread_cond_init(&e->cond, NULL) != 0) {
+    rc = pthread_cond_init(&e->cond, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "[error] pthread_cond_init: %s (code %d)\n", strerror(rc), rc);
         pthread_mutex_destroy(&e->mutex);
         free(e->buf);
         free(e);
@@ -129,7 +137,7 @@ struct entry *entry_create(void) {
 }
 
 static void entry_destroy(struct entry *e) {
-    cache_unreserve(e->cap); 
+    cache_unreserve(e->cap);
     pthread_mutex_destroy(&e->mutex);
     pthread_cond_destroy(&e->cond);
     free(e->key);
@@ -160,18 +168,20 @@ int entry_append(struct entry *e, const char *data, size_t n) {
 
     size_t new_cap = old_cap;
     while (need > new_cap) {
-        new_cap *= 2;
+        new_cap *= BUF_GROWTH_FACTOR;
     }
     size_t delta = new_cap - old_cap;
     if (delta > 0 && cache_reserve(delta, new_cap) != 0) {
         return -1;
     }
+
     pthread_mutex_lock(&e->mutex);
     if (delta > 0) {
         char *nb = realloc(e->buf, new_cap);
         if (!nb) {
             pthread_mutex_unlock(&e->mutex);
-            cache_unreserve(delta);  
+            fprintf(stderr, "[error] realloc entry buffer\n");
+            cache_unreserve(delta);
             return -1;
         }
         e->buf = nb;
@@ -193,8 +203,8 @@ void entry_finish(struct entry *e, enum entry_state st) {
 
 ssize_t entry_read(struct entry *e, size_t offset, char *out, size_t max) {
     pthread_mutex_lock(&e->mutex);
-    while (e->len == offset && e->state == ENTRY_DOWNLOADING && 
-        !cache_is_shutting_down()) {
+    while (e->len == offset && e->state == ENTRY_DOWNLOADING &&
+           !cache_is_shutting_down()) {
         pthread_cond_wait(&e->cond, &e->mutex);
     }
 
@@ -215,6 +225,16 @@ ssize_t entry_read(struct entry *e, size_t offset, char *out, size_t max) {
     return r;
 }
 
+
+static void unlink_entry(struct entry *e) {
+    struct entry **pp = &table_head;
+    while (*pp != e) {
+        pp = &(*pp)->next;
+    }
+    *pp = e->next;
+    e->in_table = 0;
+}
+
 struct entry *cache_acquire(const char *key, int *created) {
     pthread_mutex_lock(&table_mutex);
 
@@ -229,12 +249,12 @@ struct entry *cache_acquire(const char *key, int *created) {
                 return e;
             }
         }
-        if (total_cache_size + ENTRY_INIT_CAP <= max_cache_size) {
-            break;                          
+        if (total_buf_bytes + ENTRY_INIT_CAP <= max_buf_bytes) {
+            break;
         }
         if (waited) {
             fprintf(stderr, "[cache] reject %s: used %zu of %zu KB, nothing to evict\n",
-                    key, total_cache_size / 1024, max_cache_size / 1024);
+                    key, total_buf_bytes / BYTES_PER_KB, max_buf_bytes / BYTES_PER_KB);
             pthread_mutex_unlock(&table_mutex);
             return NULL;
         }
@@ -245,6 +265,7 @@ struct entry *cache_acquire(const char *key, int *created) {
     char *key_copy = strdup(key);
     if (!key_copy) {
         pthread_mutex_unlock(&table_mutex);
+        fprintf(stderr, "[error] strdup entry key\n");
         return NULL;
     }
     struct entry *e = entry_create();
@@ -259,21 +280,12 @@ struct entry *cache_acquire(const char *key, int *created) {
     e->last_used = ++lru_clock;
     e->next = table_head;
     table_head = e;
-    total_cache_size += e->cap;
+    total_buf_bytes += e->cap;
     wake_monitor();
 
     pthread_mutex_unlock(&table_mutex);
     *created = 1;
     return e;
-}
-
-static void unlink_entry(struct entry *e) {
-    struct entry **pp = &table_head;
-    while (*pp != e) {
-        pp = &(*pp)->next;
-    }
-    *pp = e->next;
-    e->in_table = 0;
 }
 
 void cache_remove(struct entry *e) {
@@ -285,9 +297,10 @@ void cache_remove(struct entry *e) {
     }
     pthread_mutex_unlock(&table_mutex);
     if (removed) {
-        entry_release(e);                
+        entry_release(e);
     }
 }
+
 
 static struct entry *pick_victim(void) {
     struct entry *victim = NULL;
@@ -302,20 +315,6 @@ static struct entry *pick_victim(void) {
     return victim;
 }
 
-void cache_shutdown(void) {
-    atomic_store(&shutting_down, 1);         
-
-    pthread_mutex_lock(&table_mutex);        
-    pthread_cond_broadcast(&gc_need_cond);    
-    pthread_cond_broadcast(&gc_done_cond);    
-    for (struct entry *e = table_head; e != NULL; e = e->next) {
-        pthread_mutex_lock(&e->mutex);
-        pthread_cond_broadcast(&e->cond);     
-        pthread_mutex_unlock(&e->mutex);
-    }
-    pthread_mutex_unlock(&table_mutex);
-}
-
 static void *monitor_thread(void *arg) {
     (void)arg;
     pthread_mutex_lock(&table_mutex);
@@ -328,17 +327,17 @@ static void *monitor_thread(void *arg) {
         }
         gc_requested = 0;
 
-        while (total_cache_size >= gc_watermark ||
-               total_cache_size + gc_needed > max_cache_size) {
+        while (total_buf_bytes >= gc_watermark ||
+               total_buf_bytes + gc_needed > max_buf_bytes) {
             struct entry *victim = pick_victim();
             if (!victim) {
-                break;                      
+                break;
             }
             unlink_entry(victim);
             fprintf(stderr, "[gc] evict %s\n", victim->key);
 
             pthread_mutex_unlock(&table_mutex);
-            entry_release(victim);         
+            entry_release(victim);
             pthread_mutex_lock(&table_mutex);
         }
 
@@ -351,18 +350,35 @@ static void *monitor_thread(void *arg) {
 }
 
 int cache_start_monitor(void) {
-    if (pthread_create(&monitor_tid, NULL, monitor_thread, NULL) != 0) {
-        perror("pthread_create monitor");
+    int rc = pthread_create(&monitor_tid, NULL, monitor_thread, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "[error] pthread_create monitor: %s (code %d)\n", strerror(rc), rc);
         return -1;
     }
     return 0;
 }
 
-void cache_destroy(void) {
-    int err = pthread_join(monitor_tid, NULL);
-    if (err) {
-        fprintf(stderr, "[cache] pthread_join monitor: %s\n", strerror(err));
+
+void cache_shutdown(void) {
+    atomic_store(&shutting_down, 1);
+
+    pthread_mutex_lock(&table_mutex);
+    pthread_cond_broadcast(&gc_need_cond);
+    pthread_cond_broadcast(&gc_done_cond);
+    for (struct entry *e = table_head; e != NULL; e = e->next) {
+        pthread_mutex_lock(&e->mutex);
+        pthread_cond_broadcast(&e->cond);
+        pthread_mutex_unlock(&e->mutex);
     }
+    pthread_mutex_unlock(&table_mutex);
+}
+
+void cache_destroy(void) {
+    int rc = pthread_join(monitor_tid, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "[error] pthread_join monitor: %s (code %d)\n", strerror(rc), rc);
+    }
+
     pthread_mutex_lock(&table_mutex);
     while (table_head != NULL) {
         struct entry *e = table_head;
