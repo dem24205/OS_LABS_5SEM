@@ -1,7 +1,13 @@
 #include "cache.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+//TODO: единообразие отсоединяемых потоков
+//общая косметика (перегруппирование функций для удобства)
+//учет монитора при shutdown
+//логирование единого формата
 
 #define ENTRY_INIT_CAP 65536
 #define REFS_NEW_ENTRY 1
@@ -22,10 +28,17 @@ static size_t max_cache_size = 0;
 static size_t gc_watermark = 0;
 static pthread_cond_t gc_need_cond = PTHREAD_COND_INITIALIZER; 
 
+static pthread_t monitor_tid;
 static pthread_cond_t gc_done_cond = PTHREAD_COND_INITIALIZER; 
 static int gc_requested = 0;         
 static unsigned long gc_epoch = 0;
 static size_t gc_needed = 0;
+
+static atomic_int shutting_down = 0;
+
+int cache_is_shutting_down(void) {
+    return atomic_load(&shutting_down);
+}
 
 static void wake_monitor(void) {
     if (total_cache_size >= gc_watermark) {
@@ -41,7 +54,7 @@ static void wait_for_monitor(size_t need) {
     unsigned long my_epoch = gc_epoch;
     gc_requested = 1;
     pthread_cond_signal(&gc_need_cond);
-    while (gc_epoch == my_epoch) {
+    while (gc_epoch == my_epoch && !cache_is_shutting_down()) {
         pthread_cond_wait(&gc_done_cond, &table_mutex);
     }
 }
@@ -180,7 +193,8 @@ void entry_finish(struct entry *e, enum entry_state st) {
 
 ssize_t entry_read(struct entry *e, size_t offset, char *out, size_t max) {
     pthread_mutex_lock(&e->mutex);
-    while (e->len == offset && e->state == ENTRY_DOWNLOADING) {
+    while (e->len == offset && e->state == ENTRY_DOWNLOADING && 
+        !cache_is_shutting_down()) {
         pthread_cond_wait(&e->cond, &e->mutex);
     }
 
@@ -288,12 +302,29 @@ static struct entry *pick_victim(void) {
     return victim;
 }
 
+void cache_shutdown(void) {
+    atomic_store(&shutting_down, 1);         
+
+    pthread_mutex_lock(&table_mutex);        
+    pthread_cond_broadcast(&gc_need_cond);    
+    pthread_cond_broadcast(&gc_done_cond);    
+    for (struct entry *e = table_head; e != NULL; e = e->next) {
+        pthread_mutex_lock(&e->mutex);
+        pthread_cond_broadcast(&e->cond);     
+        pthread_mutex_unlock(&e->mutex);
+    }
+    pthread_mutex_unlock(&table_mutex);
+}
+
 static void *monitor_thread(void *arg) {
     (void)arg;
     pthread_mutex_lock(&table_mutex);
     for (;;) {
-        while (!gc_requested) {
+        while (!gc_requested && !cache_is_shutting_down()) {
             pthread_cond_wait(&gc_need_cond, &table_mutex);
+        }
+        if (cache_is_shutting_down()) {
+            break;
         }
         gc_requested = 0;
 
@@ -315,15 +346,30 @@ static void *monitor_thread(void *arg) {
         gc_epoch++;
         pthread_cond_broadcast(&gc_done_cond);
     }
+    pthread_mutex_unlock(&table_mutex);
     return NULL;
 }
 
 int cache_start_monitor(void) {
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, monitor_thread, NULL) != 0) {
+    if (pthread_create(&monitor_tid, NULL, monitor_thread, NULL) != 0) {
         perror("pthread_create monitor");
         return -1;
     }
-    pthread_detach(tid);
     return 0;
+}
+
+void cache_destroy(void) {
+    int err = pthread_join(monitor_tid, NULL);
+    if (err) {
+        fprintf(stderr, "[cache] pthread_join monitor: %s\n", strerror(err));
+    }
+    pthread_mutex_lock(&table_mutex);
+    while (table_head != NULL) {
+        struct entry *e = table_head;
+        unlink_entry(e);
+        pthread_mutex_unlock(&table_mutex);
+        entry_release(e);
+        pthread_mutex_lock(&table_mutex);
+    }
+    pthread_mutex_unlock(&table_mutex);
 }

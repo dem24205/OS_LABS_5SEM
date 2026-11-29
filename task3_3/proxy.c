@@ -53,6 +53,39 @@
 #define STATUS_INTERNAL_ERROR "500 Internal Server Error"
 #define STATUS_BAD_GATEWAY "502 Bad Gateway"
 
+#define SHUTDOWN_TIMEOUT_SEC 5
+
+static sigset_t shutdown_sigs;
+
+static int listen_fd = -1;
+
+static pthread_mutex_t active_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t active_cond = PTHREAD_COND_INITIALIZER;
+static int active_threads = 0;
+
+static void thread_enter(void) {
+    pthread_mutex_lock(&active_mutex);
+    active_threads++;
+    pthread_mutex_unlock(&active_mutex);
+}
+
+static void thread_leave(void) {
+    pthread_mutex_lock(&active_mutex);
+    active_threads--;
+    if (active_threads == 0) {
+        pthread_cond_broadcast(&active_cond);
+    }
+    pthread_mutex_unlock(&active_mutex);
+}
+
+static void wait_for_threads(void) {
+    pthread_mutex_lock(&active_mutex);
+    while (active_threads > 0) {
+        pthread_cond_wait(&active_cond, &active_mutex);
+    }
+    pthread_mutex_unlock(&active_mutex);
+}
+
 static int send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -232,6 +265,9 @@ static int read_headers(int fd, struct entry *e, int *status) {
         if (n <= 0) {
             return -1;
         }
+        if (cache_is_shutting_down()) {
+            return -1;
+        }
         if (entry_append(e, hdr + len, (size_t)n) != 0) {
             return -1;
         }
@@ -261,6 +297,9 @@ static int pump_body(int fd, struct entry *e) {
         }
         if (n == 0) {
             return 0;
+        }
+        if (cache_is_shutting_down()) {
+            return -1;
         }
         if (entry_append(e, buf, (size_t)n) != 0) {
             return -1;
@@ -296,7 +335,8 @@ static void *downloader_thread(void *p) {
     }
     entry_finish(e, rc == 0 ? ENTRY_DONE : ENTRY_FAILED);
     free(a);
-    entry_release(e);         
+    entry_release(e);
+    thread_leave();         
     return NULL;
 }
 
@@ -317,8 +357,10 @@ static int start_download(struct entry *e, const struct request *r) {
     snprintf(a->port, sizeof(a->port), "%s", r->port);
     snprintf(a->path, sizeof(a->path), "%s", r->path);
 
+    thread_enter();
     pthread_t tid;
     if (pthread_create(&tid, NULL, downloader_thread, a) != 0) {
+        thread_leave();
         free(a);
         abort_download(e);
         return -1;
@@ -341,6 +383,9 @@ static void stream_to_client(int fd, struct entry *e) {
     char buf[BUF_SIZE];
     size_t sent = 0;
     for (;;) {
+        if (cache_is_shutting_down()) {
+            break;
+        }
         ssize_t n = entry_read(e, sent, buf, sizeof(buf));
         if (n == 0) {
             break;
@@ -390,6 +435,7 @@ static void *client_thread(void *arg) {
         serve_request(client_fd, &r);
     }
     close(client_fd);
+    thread_leave();
     return NULL;
 }
 
@@ -435,15 +481,38 @@ static void spawn_client(int cfd, const pthread_attr_t *attr) {
         return;
     }
     *arg = cfd;
+    thread_enter();
     pthread_t tid;
     if (pthread_create(&tid, attr, client_thread, arg) != 0) {
+        thread_leave();
         free(arg);
         close(cfd);
     }
 }
 
+static void alarm_handler(int sig) {
+    (void)sig;
+    static const char msg[] = "[shutdown] timeout, forced exit\n";
+    ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void)r;
+    _exit(1);
+}
+
+static void *signal_thread(void *arg) {
+    (void)arg;
+    int sig = 0;
+    if (sigwait(&shutdown_sigs, &sig) != 0) {
+        return NULL;
+    }
+    fprintf(stderr, "[signal] got signal %d, shutting down\n", sig);
+    alarm(SHUTDOWN_TIMEOUT_SEC);
+    cache_shutdown();
+    shutdown(listen_fd, SHUT_RDWR);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
-        int port = DEFAULT_PORT, opt;
+    int port = DEFAULT_PORT, opt;
     long cache_mb = DEFAULT_CACHE_MB;
     while ((opt = getopt(argc, argv, "p:m:h")) != -1) {
         switch (opt) {
@@ -469,15 +538,37 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bad cache size\n");
         return 1;
     }
-    cache_set_limit((size_t)cache_mb * BYTES_PER_MB);
-    if (cache_start_monitor() != 0) {
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = alarm_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, NULL);
+
+    sigemptyset(&shutdown_sigs);
+    sigaddset(&shutdown_sigs, SIGINT);
+    sigaddset(&shutdown_sigs, SIGTERM);
+    sigaddset(&shutdown_sigs, SIGQUIT);
+    if (pthread_sigmask(SIG_BLOCK, &shutdown_sigs, NULL) != 0) {
+        fprintf(stderr, "pthread_sigmask failed\n");
+        return 1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+
+    listen_fd = create_listener(port);
+    if (listen_fd < 0) {
         return 1;
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    pthread_t sig_tid;
+    if (pthread_create(&sig_tid, NULL, signal_thread, NULL) != 0) {
+        fprintf(stderr, "cannot start signal thread\n");
+        return 1;
+    }
+    pthread_detach(sig_tid);
 
-    int lfd = create_listener(port);
-    if (lfd < 0) {
+    cache_set_limit((size_t)cache_mb * BYTES_PER_MB);
+    if (cache_start_monitor() != 0) {
         return 1;
     }
 
@@ -487,13 +578,23 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "proxy listening on port %d\n", port);
     for (;;) {
-        int cfd = accept(lfd, NULL, NULL);
+        if (cache_is_shutting_down()) {
+            break;
+        }
+        int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) {
-            if (errno != EINTR) {
+            if (errno != EINTR && !cache_is_shutting_down()) {
                 perror("accept");
             }
             continue;
         }
         spawn_client(cfd, &attr);
     }
+
+    fprintf(stderr, "[shutdown] stopped accepting clients\n");
+    wait_for_threads();
+    cache_destroy();
+    fprintf(stderr, "[shutdown] all threads finished\n");
+    close(listen_fd);
+    return 0;
 }
