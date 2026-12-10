@@ -81,9 +81,9 @@ static void wait_for_threads(void) {
     pthread_mutex_unlock(&active_mutex);
 }
 
-static void wake_thread_waiters(void) {
+static void wake_main_thread(void) {
     pthread_mutex_lock(&active_mutex);
-    pthread_cond_broadcast(&active_cond);
+    pthread_cond_signal(&active_cond);
     pthread_mutex_unlock(&active_mutex);
 }
 
@@ -485,7 +485,7 @@ static void *signal_thread(void *arg) {
     fprintf(stderr, "[signal] got signal %d, shutting down\n", sig);
     alarm(SHUTDOWN_TIMEOUT_SEC);
     cache_shutdown();
-    wake_thread_waiters();
+    wake_main_thread();
     shutdown(listen_fd, SHUT_RDWR);
     return NULL;
 }
@@ -535,71 +535,80 @@ static void spawn_client(int cfd) {
     }
 }
 
-int main(int argc, char **argv) {
-    int port = DEFAULT_PORT, opt, rc;
-    long cache_mb = DEFAULT_CACHE_MB;
+static void print_usage(const char *prog) {
+    fprintf(stderr, "Usage: %s [-p port] [-m cache_mb]\n", prog);
+}
+
+struct config {
+    int cache_mb;
+    int port;
+};
+
+static int parse_args(int argc, char **argv, struct config *conf) {
+    int arg_port = DEFAULT_PORT;
+    int arg_cache = DEFAULT_CACHE_MB;
+    int opt;
     while ((opt = getopt(argc, argv, "p:m:h")) != -1) {
         switch (opt) {
         case 'p':
-            port = atoi(optarg);
+            arg_port = atoi(optarg);
             break;
         case 'm':
-            cache_mb = atol(optarg);
+            arg_cache = atoi(optarg);
             break;
         case 'h':
-            fprintf(stderr, "Usage: %s [-p port] [-m cache_mb]\n", argv[0]);
-            return 0;
+            print_usage(argv[0]);
+            exit(0);
         default:
-            return 1;
+            return -1;
         }
     }
-    if (port <= 0 || port > MAX_PORT) {
+    if (arg_port <= 0 || arg_port > MAX_PORT) {
         fprintf(stderr, "[error] bad port\n");
-        return 1;
+        return -1;
     }
-    if (cache_mb <= 0) {
+    if (arg_cache <= 0) {
         fprintf(stderr, "[error] bad cache size\n");
-        return 1;
+        return -1;
     }
+    conf->port = arg_port;
+    conf->cache_mb = arg_cache;
+    return 0;
+}
 
+static int setup_signals(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = alarm_handler;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGALRM, &sa, NULL);
-
+    int rc = sigaction(SIGALRM, &sa, NULL);
+    if (rc) {
+        fprintf(stderr, "[error] sigaction: %s (code %d)\n", strerror(errno), errno);
+        return -1;
+    }
     sigemptyset(&shutdown_sigs);
     sigaddset(&shutdown_sigs, SIGINT);
     sigaddset(&shutdown_sigs, SIGTERM);
     sigaddset(&shutdown_sigs, SIGQUIT);
     rc = pthread_sigmask(SIG_BLOCK, &shutdown_sigs, NULL);
-    if (rc != 0) {
+    if (rc) {
         fprintf(stderr, "[error] pthread_sigmask: %s (code %d)\n", strerror(rc), rc);
-        return 1;
+        return -1;
     }
-    signal(SIGPIPE, SIG_IGN);
+    return 0;
+}
 
-    listen_fd = create_listener(port);
-    if (listen_fd < 0) {
-        return 1;
+static int create_signal_thread(void) {
+    int rc = start_detached(signal_thread, NULL);
+    if (rc) {
+        fprintf(stderr, "[error] create_signal_thread: %s (code %d)\n", strerror(rc), rc);
+        return -1;
     }
+    return 0;
+}
 
-    rc = start_detached(signal_thread, NULL);
-    if (rc != 0) {
-        fprintf(stderr, "[error] pthread_create signal: %s (code %d)\n", strerror(rc), rc);
-        return 1;
-    }
-
-    cache_set_limit((size_t)cache_mb * BYTES_PER_MB);
-    if (cache_start_monitor() != 0) {
-        return 1;
-    }
-
-    fprintf(stderr, "proxy listening on port %d\n", port);
-    for (;;) {
-        if (cache_is_shutting_down()) {
-            break;
-        }
+static void accept_loop(void) {
+    while (!cache_is_shutting_down()) {
         int cfd = accept(listen_fd, NULL, NULL);
         if (cfd < 0) {
             int err = errno;
@@ -616,11 +625,46 @@ int main(int argc, char **argv) {
         }
         spawn_client(cfd);
     }
+}
 
+static void shutdown_proxy(void) {
     fprintf(stderr, "[shutdown] stopped accepting clients\n");
     wait_for_threads();
     cache_destroy();
     fprintf(stderr, "[shutdown] all threads finished\n");
     close(listen_fd);
+}
+
+int main(int argc, char **argv) {
+    struct config conf;
+    int rc = parse_args(argc, argv, &conf);
+    if (rc) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    rc = setup_signals();
+    if (rc) {
+        return 1;
+    }
+    
+    listen_fd = create_listener(conf.port);
+    if (listen_fd < 0) {
+        return 1;
+    }
+
+    rc = create_signal_thread();
+    if (rc) {
+        return 1;
+    }
+
+    rc = cache_create_monitor((size_t)conf.cache_mb * BYTES_PER_MB);
+    if (rc) {
+        return 1;
+    }
+
+    fprintf(stderr, "proxy listening on port %d\n", conf.port);
+    accept_loop();
+    shutdown_proxy();
     return 0;
 }

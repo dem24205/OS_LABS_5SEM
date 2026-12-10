@@ -39,8 +39,7 @@ int cache_is_shutting_down(void) {
     return atomic_load(&shutting_down);
 }
 
-
-void cache_set_limit(size_t bytes) {
+static void cache_set_limit(size_t bytes) {
     pthread_mutex_lock(&table_mutex);
     max_buf_bytes = bytes;
     gc_watermark = bytes / PERCENT_TOTAL * GC_WATERMARK_PERCENT;
@@ -349,15 +348,15 @@ static void *monitor_thread(void *arg) {
     return NULL;
 }
 
-int cache_start_monitor(void) {
+int cache_create_monitor(size_t bytes) {
+    cache_set_limit(bytes);
     int rc = pthread_create(&monitor_tid, NULL, monitor_thread, NULL);
-    if (rc != 0) {
-        fprintf(stderr, "[error] pthread_create monitor: %s (code %d)\n", strerror(rc), rc);
+    if (rc) {
+        fprintf(stderr, "[error] cache_create_monitor: %s (code %d)\n", strerror(rc), rc);
         return -1;
     }
     return 0;
 }
-
 
 void cache_shutdown(void) {
     atomic_store(&shutting_down, 1);

@@ -37,8 +37,7 @@ ssize_t entry_read(struct entry *e, size_t offset, char *out, size_t max);
 struct entry *cache_acquire(const char *key, int *created);
 void cache_remove(struct entry *e);
 
-void cache_set_limit(size_t bytes);
-int cache_start_monitor(void);
+int cache_create_monitor(size_t bytes);
 
 int cache_is_shutting_down(void);
 void cache_shutdown(void);
