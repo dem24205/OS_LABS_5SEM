@@ -518,7 +518,7 @@ static int create_listener(int port) {
 }
 
 static void spawn_client(int cfd) {
-    int *arg = malloc(sizeof(*arg));
+    int *arg = malloc(sizeof(int));
     if (!arg) {
         fprintf(stderr, "[error] malloc client arg\n");
         close(cfd);
