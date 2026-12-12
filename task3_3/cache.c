@@ -5,8 +5,9 @@
 
 #include "cache.h"
 
-#define ENTRY_INIT_CAP 65536
-#define BUF_GROWTH_FACTOR 2
+#define CHUNK_SIZE 65536
+#define CHUNKS_INIT_CAP 16
+#define GROWTH_FACTOR 2
 #define BYTES_PER_KB 1024
 
 #define REFS_NEW_ENTRY 1
@@ -103,24 +104,37 @@ static void cache_unreserve(size_t bytes) {
     pthread_mutex_unlock(&table_mutex);
 }
 
+static void free_storage(struct entry *e) {
+    for (size_t i = 0; i < e->n_chunks; i++) {
+        free(e->chunks[i]);
+    }
+    free(e->chunks);
+}
 
 struct entry *entry_create(void) {
-    struct entry *e = calloc(1, sizeof *e);
+    struct entry *e = calloc(1, sizeof(struct entry));
     if (!e) {
         return NULL;
     }
-    e->buf = malloc(ENTRY_INIT_CAP);
-    if (!e->buf) {
+    e->chunks = malloc(CHUNKS_INIT_CAP * sizeof(char *));
+    if (!e->chunks) {
         free(e);
         return NULL;
     }
-    e->cap = ENTRY_INIT_CAP;
+    e->chunks[0] = malloc(CHUNK_SIZE);
+    if (!e->chunks[0]) {
+        free(e->chunks);
+        free(e);
+        return NULL;
+    }
+    e->n_chunks = 1;
+    e->chunks_cap = CHUNKS_INIT_CAP;
     e->state = ENTRY_DOWNLOADING;
     e->refs = REFS_NEW_ENTRY;
     int rc = pthread_mutex_init(&e->mutex, NULL);
     if (rc != 0) {
         fprintf(stderr, "[error] pthread_mutex_init: %s (code %d)\n", strerror(rc), rc);
-        free(e->buf);
+        free_storage(e);
         free(e);
         return NULL;
     }
@@ -128,7 +142,7 @@ struct entry *entry_create(void) {
     if (rc != 0) {
         fprintf(stderr, "[error] pthread_cond_init: %s (code %d)\n", strerror(rc), rc);
         pthread_mutex_destroy(&e->mutex);
-        free(e->buf);
+        free_storage(e);
         free(e);
         return NULL;
     }
@@ -136,11 +150,11 @@ struct entry *entry_create(void) {
 }
 
 static void entry_destroy(struct entry *e) {
-    cache_unreserve(e->cap);
+    cache_unreserve(e->n_chunks * CHUNK_SIZE);
     pthread_mutex_destroy(&e->mutex);
     pthread_cond_destroy(&e->cond);
     free(e->key);
-    free(e->buf);
+    free_storage(e);
     free(e);
 }
 
@@ -159,37 +173,57 @@ void entry_release(struct entry *e) {
     }
 }
 
-int entry_append(struct entry *e, const char *data, size_t n) {
-    pthread_mutex_lock(&e->mutex);
-    size_t need = e->len + n;
-    size_t old_cap = e->cap;
-    pthread_mutex_unlock(&e->mutex);
-
-    size_t new_cap = old_cap;
-    while (need > new_cap) {
-        new_cap *= BUF_GROWTH_FACTOR;
+static int add_chunk(struct entry *e) {
+    size_t after = (e->n_chunks + 1) * CHUNK_SIZE;
+    if (cache_reserve(CHUNK_SIZE, after) != 0) {
+        return -1;
     }
-    size_t delta = new_cap - old_cap;
-    if (delta > 0 && cache_reserve(delta, new_cap) != 0) {
+
+    char *c = malloc(CHUNK_SIZE);
+    if (!c) {
+        fprintf(stderr, "[error] malloc chunk\n");
+        cache_unreserve(CHUNK_SIZE);
         return -1;
     }
 
     pthread_mutex_lock(&e->mutex);
-    if (delta > 0) {
-        char *nb = realloc(e->buf, new_cap);
-        if (!nb) {
+    if (e->n_chunks == e->chunks_cap) {
+        size_t new_cap = e->chunks_cap * GROWTH_FACTOR;
+        char **na = realloc(e->chunks, new_cap * sizeof(char *));
+        if (!na) {
             pthread_mutex_unlock(&e->mutex);
-            fprintf(stderr, "[error] realloc entry buffer\n");
-            cache_unreserve(delta);
+            fprintf(stderr, "[error] realloc chunk array\n");
+            free(c);
+            cache_unreserve(CHUNK_SIZE);
             return -1;
         }
-        e->buf = nb;
-        e->cap = new_cap;
+        e->chunks = na;
+        e->chunks_cap = new_cap;
     }
-    memcpy(e->buf + e->len, data, n);
-    e->len += n;
-    pthread_cond_broadcast(&e->cond);
+    e->chunks[e->n_chunks++] = c;
     pthread_mutex_unlock(&e->mutex);
+    return 0;
+}
+
+int entry_append(struct entry *e, const char *data, size_t n) {
+    while (n > 0) {
+        pthread_mutex_lock(&e->mutex);
+        size_t space = e->n_chunks * CHUNK_SIZE - e->len;
+        if (space == 0) {
+            pthread_mutex_unlock(&e->mutex);
+            if (add_chunk(e) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        size_t k = n < space ? n : space;
+        memcpy(e->chunks[e->len / CHUNK_SIZE] + e->len % CHUNK_SIZE, data, k);
+        e->len += k;
+        pthread_cond_broadcast(&e->cond);
+        pthread_mutex_unlock(&e->mutex);
+        data += k;
+        n -= k;
+    }
     return 0;
 }
 
@@ -209,11 +243,15 @@ ssize_t entry_read(struct entry *e, size_t offset, char *out, size_t max) {
 
     ssize_t r;
     if (e->len > offset) {
+        size_t in_chunk = CHUNK_SIZE - offset % CHUNK_SIZE;
         size_t n = e->len - offset;
+        if (n > in_chunk) {
+            n = in_chunk;
+        }
         if (n > max) {
             n = max;
         }
-        memcpy(out, e->buf + offset, n);
+        memcpy(out, e->chunks[offset / CHUNK_SIZE] + offset % CHUNK_SIZE, n);
         r = (ssize_t)n;
     } else if (e->state == ENTRY_DONE) {
         r = 0;
@@ -248,7 +286,7 @@ struct entry *cache_acquire(const char *key, int *created) {
                 return e;
             }
         }
-        if (total_buf_bytes + ENTRY_INIT_CAP <= max_buf_bytes) {
+        if (total_buf_bytes + CHUNK_SIZE <= max_buf_bytes) {
             break;
         }
         if (waited) {
@@ -257,7 +295,7 @@ struct entry *cache_acquire(const char *key, int *created) {
             pthread_mutex_unlock(&table_mutex);
             return NULL;
         }
-        wait_for_monitor(ENTRY_INIT_CAP);
+        wait_for_monitor(CHUNK_SIZE);
         waited = 1;
     }
 
@@ -279,7 +317,7 @@ struct entry *cache_acquire(const char *key, int *created) {
     e->last_used = ++lru_clock;
     e->next = table_head;
     table_head = e;
-    total_buf_bytes += e->cap;
+    total_buf_bytes += CHUNK_SIZE;
     wake_monitor();
 
     pthread_mutex_unlock(&table_mutex);

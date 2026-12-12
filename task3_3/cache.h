@@ -13,9 +13,10 @@ enum entry_state {
 };
 
 struct entry {
-    char *buf;
+    char **chunks;
+    size_t n_chunks;
+    size_t chunks_cap;
     size_t len;
-    size_t cap;
     enum entry_state state;
     int refs;
     pthread_mutex_t mutex;

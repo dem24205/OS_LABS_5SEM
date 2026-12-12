@@ -373,7 +373,7 @@ static void abort_download(struct entry *e) {
 }
 
 static int start_download(struct entry *e, const struct request *r) {
-    struct dl_arg *a = malloc(sizeof(*a));
+    struct dl_arg *a = malloc(sizeof(struct dl_arg));
     if (!a) {
         fprintf(stderr, "[error] malloc loader arg\n");
         abort_download(e);
